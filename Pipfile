@@ -4,11 +4,13 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-guru = {ref = "6c864e1", git = "https://github.com/guruhq/py-sdk.git"}
-ghapi = "*"
-pytest = "*"
+guru = {ref = "8b68816", git = "https://github.com/guruhq/py-sdk.git"}
 
 [dev-packages]
+types-beautifulsoup4 = "*"
+mypy = "*"
+bandit = "*"
+types-requests = "*"
 
 [requires]
 python_version = "3.11"

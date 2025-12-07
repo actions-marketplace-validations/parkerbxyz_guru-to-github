@@ -4,6 +4,7 @@ Sync card content from Guru to a GitHub repository.
 
 import base64
 import re
+import subprocess  # nosec B404
 import time
 import uuid
 from functools import lru_cache
@@ -14,6 +15,7 @@ import guru
 import requests
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter, Retry
+from urllib.parse import quote
 
 
 class GitHubPublisher(guru.PublisherFolders):
@@ -23,9 +25,15 @@ class GitHubPublisher(guru.PublisherFolders):
 
     def __init__(self, source):
         super().__init__(source)
-        # self.dry_run = True
+        if environ.get("PUBLISH_UNVERIFIED_CARDS"):
+            self.skip_unverified_cards = False
+        if environ.get("DRY_RUN"):
+            self.dry_run = True
 
     def get_headers(self, media_type="application/vnd.github+json"):
+        """
+        Get the headers for a GitHub API request.
+        """
         headers = {
             "Accept": media_type,
             "Authorization": f"Bearer {environ['GITHUB_TOKEN']}",
@@ -71,13 +79,13 @@ class GitHubPublisher(guru.PublisherFolders):
         metadata["external_url"] = response_json["html_url"]
 
     @lru_cache
-    def get_repository_content(self, path=""):
+    def get_repository_content(self, file_path=""):
         """
         Get the contents of a file or directory in a GitHub repository.
         """
         github_api_url = environ["GITHUB_API_URL"]
         repository = environ["GITHUB_REPOSITORY"]
-        url = f"{github_api_url}/repos/{repository}/contents/{path}"
+        url = f"{github_api_url}/repos/{repository}/contents/{quote(file_path)}"
 
         response = requests.get(
             url,
@@ -90,21 +98,19 @@ class GitHubPublisher(guru.PublisherFolders):
 
         return response
 
-    def delete_a_file(self, path: str, commit_message: str, sha: str):
+    def delete_a_file(self, file_path: str, commit_message: str, sha: str):
         """
         Delete a file in a GitHub repository.
         Documentation: https://docs.github.com/rest/repos/contents#delete-a-file
         """
         github_api_url = environ["GITHUB_API_URL"]
         repository = environ["GITHUB_REPOSITORY"]
-        url = f"{github_api_url}/repos/{repository}/contents/{path}"
+        url = f"{github_api_url}/repos/{repository}/contents/{quote(file_path)}"
         github_ref_name = environ["GITHUB_REF_NAME"]
 
         data = {
             "message": commit_message,
-            "sha": sha
-            if not None
-            else self.get_repository_content(path).json().get("sha"),
+            "sha": sha or self.get_repository_content(file_path).json().get("sha"),
             "branch": github_ref_name,
         }
 
@@ -113,7 +119,9 @@ class GitHubPublisher(guru.PublisherFolders):
         )
 
         if not response.ok:
-            raise Exception(f"Failed to delete {path}")
+            print(f"Failed to delete {file_path}")
+            print(response.json().get("message"))
+            response.raise_for_status()
 
         # Clear repository content cache
         self.get_repository_content.cache_clear()
@@ -154,9 +162,9 @@ class GitHubPublisher(guru.PublisherFolders):
         response = session.post(url, json=data, headers=self.get_headers(), timeout=20)
 
         if not response.ok:
-            raise Exception(
-                f"Failed to create a tree. Reason: {response.reason} ({response.status_code})."
-            )
+            print(f"Failed to create a tree: {data}")
+            print(response.json().get("message"))
+            response.raise_for_status()
 
         results = response.json()
 
@@ -187,7 +195,7 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         external_collection_directory_path = environ["COLLECTION_DIRECTORY_PATH"]
         collection_path = (
-            f"{external_collection_directory_path}/{collection.name}".rstrip()
+            f"{external_collection_directory_path}/{collection.name}".strip()
         )
         return collection_path
 
@@ -197,21 +205,21 @@ class GitHubPublisher(guru.PublisherFolders):
         This builds the path for a folder in the GitHub repository.
         """
         # Ensure we have the full folder object
-        folder: guru.Folder = source.get_folder(folder.id)
+        full_folder: guru.Folder = source.get_folder(folder.id)
         # folder: guru.Folder = guru.Guru.get_folder(folder.id)
 
-        collection_home_folder: guru.Folder = folder.get_home()
-        collection_path: str = self.get_external_collection_path(folder.collection)
+        collection_home_folder: guru.Folder = full_folder.get_home()
+        collection_path: str = self.get_external_collection_path(full_folder.collection)
 
-        if folder.id == collection_home_folder.id:
+        if full_folder.id == collection_home_folder.id:
             return collection_path
 
-        folder_path: str = folder.title.rstrip()
-        parent_folder: guru.Folder = folder.get_parent()
+        folder_path: str = full_folder.title.strip()
+        parent_folder: guru.Folder = full_folder.get_parent()
 
         # Get path by recursively prefixing parent folders to the path
         while parent_folder.id != collection_home_folder.id:
-            folder_path = f"{parent_folder.title}/{folder_path.rstrip()}"
+            folder_path = f"{parent_folder.title.strip()}/{folder_path}"
             parent_folder = parent_folder.get_parent()
 
         full_folder_path = f"{collection_path}/{folder_path}"
@@ -239,7 +247,7 @@ class GitHubPublisher(guru.PublisherFolders):
     def create_or_update_file_contents(
         self,
         guru_id: str,
-        path: str,
+        file_path: str,
         commit_message: str,
         content: str,
         sha="",
@@ -250,21 +258,21 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         github_api_url = environ["GITHUB_API_URL"]
         repository = environ["GITHUB_REPOSITORY"]
-        url = f"{github_api_url}/repos/{repository}/contents/{path}"
+        url = f"{github_api_url}/repos/{repository}/contents/{quote(file_path)}"
         github_ref_name = environ["GITHUB_REF_NAME"]
 
-        file_exists = self.get_repository_content(path).ok
+        file_exists = self.get_repository_content(file_path).ok
         if file_exists:
             # SHA is required when updating an existing file
-            sha = sha or self.get_repository_content(path).json().get("sha")
+            sha = sha or self.get_repository_content(file_path).json().get("sha")
 
             # Compare the content of the file in the repository to the content
             # we're trying to publish. If they're the same, don't update the file.
             # This prevents unnecessary commits to the repository.
-            file_content = self.get_repository_content(path).json().get("content")
+            file_content = self.get_repository_content(file_path).json().get("content")
             file_content = str(base64.b64decode(file_content), "utf-8")
             if file_content == content:
-                return self.get_repository_content(path)
+                return self.get_repository_content(file_path)
 
         data = {
             "message": commit_message,
@@ -279,9 +287,9 @@ class GitHubPublisher(guru.PublisherFolders):
         response = requests.put(url, json=data, headers=self.get_headers(), timeout=20)
 
         if not response.ok:
-            raise Exception(
-                f"Failed to create or update file contents. Reason: {response.reason} ({response.status_code})."
-            )
+            print(f"Failed to create or update file contents: {data}")
+            print(response.json().get("message"))
+            response.raise_for_status()
 
         if response.status_code == 200:  # OK (Updated)
             self.update_external_metadata(guru_id, response.json())
@@ -312,9 +320,9 @@ class GitHubPublisher(guru.PublisherFolders):
         response = requests.post(url, json=data, headers=self.get_headers(), timeout=20)
 
         if not response.ok:
-            raise Exception(
-                f"Failed to create a commit. Reason: {response.reason} ({response.status_code})."
-            )
+            print(f"Failed to create a commit: {data}")
+            print(response.json().get("message"))
+            response.raise_for_status()
 
         results = response.json()
 
@@ -350,6 +358,49 @@ class GitHubPublisher(guru.PublisherFolders):
 
         return results
 
+    def get_external_path_by_sha(self, sha):
+        """
+        Attempt to find the path of a file in the repository HEAD by its blob SHA.
+        This can help the script recover when the metadata file is not in sync with the repository.
+        """
+        # List all files in the current commit of the current branch recursively
+        git_process = subprocess.run(
+            ["/usr/bin/git", "ls-tree", "-r", "HEAD"],
+            check=True,
+            text=True,
+            capture_output=True,
+        )  # nosec B603
+
+        try:
+            # Find the line that contains the SHA
+            grep_process = subprocess.run(
+                ["/usr/bin/grep", sha],
+                input=git_process.stdout,
+                check=True,
+                text=True,
+                capture_output=True,
+            )  # nosec B603
+        except subprocess.CalledProcessError:
+            print(f"SHA {sha} not found in the repository")
+            return None
+
+        # Extract the path from the line with the SHA
+        cut_process = subprocess.run(
+            ["/usr/bin/cut", "-f", "2"],
+            input=grep_process.stdout,
+            check=True,
+            text=True,
+            capture_output=True,
+        )  # nosec B603
+
+        # We get a relative path because this script is run from the collection directory
+        relative_path = cut_process.stdout.strip()
+
+        collection_directory_path = environ["COLLECTION_DIRECTORY_PATH"]
+
+        # Return the full path so it can be passed to the GitHub API
+        return path.join(collection_directory_path, relative_path)
+
     def update_a_reference(self, ref: str, sha):
         """
         Update a Git reference.
@@ -357,7 +408,6 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         github_api_url = environ["GITHUB_API_URL"]
         repository = environ["GITHUB_REPOSITORY"]
-        # url = f"{github_api_url}/repos/{repository}/git/refs/{ref}"
         url = f"{github_api_url}/repos/{repository}/git/{ref}"
 
         data = {
@@ -369,9 +419,9 @@ class GitHubPublisher(guru.PublisherFolders):
         )
 
         if not response.ok:
-            raise Exception(
-                f"Failed to update reference. Reason: {response.reason} ({response.status_code})."
-            )
+            print(f"Failed to update reference: {data}")
+            print(response.json().get("message"))
+            response.raise_for_status()
 
         # Clear repository content cache
         self.get_repository_content.cache_clear()
@@ -413,7 +463,8 @@ class GitHubPublisher(guru.PublisherFolders):
 
         update_a_reference_response = self.update_a_reference(github_ref, commit_sha)
 
-        if self.get_type(guru_id) == "collection":
+        guru_object_type = self.get_type(guru_id)
+        if guru_object_type == "collection":
             new_path = f"{new_path}/README.md"
 
         # Wait a second for the reference to be updated
@@ -421,10 +472,9 @@ class GitHubPublisher(guru.PublisherFolders):
 
         content_response = self.get_repository_content(new_path)
         if not content_response.ok:
-            raise Exception(
-                f"Failed to get external metadata for renamed file. \
-                Reason: {content_response.reason} ({content_response.status_code})."
-            )
+            print(f"Failed to get external metadata for renamed {guru_object_type} ('{old_path}' → '{new_path}')")
+            print(content_response.json().get("message"))
+            content_response.raise_for_status()
 
         self.update_external_metadata(guru_id, content_response.json())
 
@@ -451,8 +501,9 @@ class GitHubPublisher(guru.PublisherFolders):
         response = self.get_repository_content(expected_path)
 
         if response.ok:
-            external_id = self.generate_external_id(collection.id, response.json())
-
+            external_id = self.get_metadata(collection.id).get(
+                "external_id", None
+            ) or self.generate_external_id(collection.id, response.json())
             return external_id
 
     def create_external_collection(self, collection: guru.Collection):
@@ -493,7 +544,7 @@ class GitHubPublisher(guru.PublisherFolders):
 
             if rename_response.ok:
                 # Replace old collection path with new collection path in metadata file
-                for guru_id, metadata in self._PublisherFolders__metadata.items():
+                for _guru_id, metadata in self._PublisherFolders__metadata.items():
                     if metadata.get("external_path"):
                         metadata["external_path"] = metadata["external_path"].replace(
                             f"{old_collection_path}/",
@@ -533,7 +584,9 @@ class GitHubPublisher(guru.PublisherFolders):
         response = self.get_repository_content(expected_path)
 
         if response.ok:
-            external_id = self.generate_external_id(folder.id, response.json())
+            external_id = self.get_metadata(folder.id).get(
+                "external_id", None
+            ) or self.generate_external_id(folder.id, response.json())
             return external_id
 
     def create_external_folder(self, folder: guru.Folder, collection: guru.Collection):
@@ -557,52 +610,61 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         folder_metadata = self.get_metadata(folder.id)
 
-        old_folder_path = folder_metadata["external_path"]
-        new_folder_path = self.get_external_folder_path(folder)
-        folder_path_changed = path.dirname(new_folder_path) != path.dirname(
-            old_folder_path
-        )
-
         old_folder_name = folder_metadata["external_name"]
         new_folder_name = folder.title
-        folder_name_changed = new_folder_name != old_folder_name
+
+        old_folder_path = folder_metadata["external_path"]
+        new_folder_path = self.get_external_folder_path(folder)
+        alt_folder_path = f"{path.dirname(new_folder_path)}/{old_folder_name}"
 
         external_folder_response = (
             self.get_repository_content(new_folder_path)
             or self.get_repository_content(old_folder_path)
-            or self.get_repository_content(
-                f"{path.dirname(new_folder_path)}/{old_folder_name}"
-            )
+            or self.get_repository_content(alt_folder_path)
         )
 
         if external_folder_response.ok:
             self.update_external_metadata(folder.id, external_folder_response.json())
 
-        if folder_path_changed or folder_name_changed:
+        current_folder_name = self.get_metadata(folder.id)["external_name"]
+        current_folder_path = self.get_metadata(folder.id)["external_path"]
+
+        folder_name_changed = new_folder_name != current_folder_name
+        folder_path_changed = path.dirname(new_folder_path) != path.dirname(
+            current_folder_path
+        )
+
+        if (folder_path_changed or folder_name_changed) and external_folder_response.ok:
             commit_message = (
-                f"Rename '{old_folder_name}' to '{new_folder_name}'"
+                f"Rename '{current_folder_name}' to '{new_folder_name}'"
                 if folder_name_changed
                 else f"Update {new_folder_name} path"
             )
 
-        if not self.get_repository_content(new_folder_path).ok:
-            rename_response = self.rename_file_or_directory(
-                folder.id,
-                old_folder_path,
-                new_folder_path,
-                commit_message,
-            )
+            new_folder_path_available = not self.get_repository_content(
+                new_folder_path
+            ).ok
 
-            if rename_response.ok:
-                # Replace old folder path with new folder path in metadata file
-                for guru_id, metadata in self._PublisherFolders__metadata.items():
-                    if metadata.get("external_path"):
-                        metadata["external_path"] = metadata["external_path"].replace(
-                            f"{old_folder_path}/",
-                            f"{new_folder_path}/",
-                        )
+            if new_folder_path_available:
+                rename_response = self.rename_file_or_directory(
+                    folder.id,
+                    current_folder_path,
+                    new_folder_path,
+                    commit_message,
+                )
 
-            return rename_response
+                if rename_response.ok:
+                    # Replace old folder path with new folder path in metadata file
+                    for _guru_id, metadata in self._PublisherFolders__metadata.items():
+                        if metadata.get("external_path"):
+                            metadata["external_path"] = metadata[
+                                "external_path"
+                            ].replace(
+                                f"{current_folder_path}/",
+                                f"{new_folder_path}/",
+                            )
+
+                return rename_response
 
         return external_folder_response
 
@@ -612,7 +674,7 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         pass
 
-    def find_external_card(self, card):
+    def find_external_card(self, card: guru.Card):
         """
         This checks if a card already exists externally by looking for a Markdown
         file with the same name.
@@ -621,14 +683,10 @@ class GitHubPublisher(guru.PublisherFolders):
         response = self.get_repository_content(expected_path)
 
         if response.ok:
-            external_id = self.generate_external_id(card.id, response.json())
+            external_id = self.get_metadata(card.id).get(
+                "external_id", None
+            ) or self.generate_external_id(card.id, response.json())
             return external_id
-
-        # # Find card by name
-        # tree = self.get_a_tree(self.get_a_commit_sha(environ["GITHUB_REF_NAME"]), recursive=True)
-        # files = [item for item in tree["tree"] if item["type"] == "blob"]
-        # card_name = f"{self.slugify(card.title)}.md"
-        # matching_file = next((file for file in files if file["path"] == card_name), None)
 
     def convert_card_content(self, card: guru.Card):
         """
@@ -636,12 +694,46 @@ class GitHubPublisher(guru.PublisherFolders):
         """
         content: BeautifulSoup = card.doc
 
-        # Replace Guru iframe wrappers with links to their source
-        iframe_wrappers = content.find_all(
-            "div", class_="ghq-card-content__iframe-responsive-wrapper"
-        )
-        for wrapper in iframe_wrappers:
-            wrapper.replace_with(wrapper.iframe["src"])
+        # Replace iframes with links to their source
+        for iframe in content.select("iframe"):
+            src = iframe.attrs.get("src")
+            if src is not None:
+                iframe.replace_with(src)
+
+        # Download images and replace image URLs with local file paths
+        for image in content.select("img"):
+            filename = image.attrs.get("data-ghq-card-content-image-filename")
+            # We expect all images to have a filename
+            if filename is None:
+                # Skip images that don't have a filename
+                continue
+
+            file_extension = path.splitext(filename)[1]
+            if not file_extension or file_extension == ".":
+                # Skip images that don't have an extension
+                continue
+
+            collection_name = f"{card.collection.name}".strip()
+            collection_path = self.get_external_collection_path(card.collection)
+            image_relative_path = f"resources/{filename}"
+            image_absolute_path = f"{collection_path}/{image_relative_path}"
+            image_download_path = f"{collection_name}/{image_relative_path}"
+            guru.download_file(
+                image.attrs.get("src"),
+                image_download_path,
+                headers={"Authorization": source._Guru__get_basic_auth_value()},
+            )
+            image.attrs["src"] = f"/{image_absolute_path}"
+
+            # Ensure the file extension is tracked by Git LFS
+            subprocess.run(
+                ["/usr/bin/git", "lfs", "track", f"*{file_extension}"], check=True
+            )  # nosec B603
+
+            # Stage the file for commit
+            subprocess.run(
+                ["/usr/bin/git", "add", image_download_path], check=True
+            )  # nosec B603
 
         # Add a title to the content that links to the card in Guru
         return f"# [{card.title}]({card.url})\n\n{content.prettify()}"
@@ -655,11 +747,6 @@ class GitHubPublisher(guru.PublisherFolders):
 
         NOTE: Pass only a folder or collection. Logic will default to collection first.
         """
-        # This method has to return the external_id of the new card. We need
-        # to remember the path that's associated with each Guru card so
-        # the next time we publish this card we can make the 'update' call to
-        # GitHub to update this particular document.
-
         card_path = self.get_external_card_path(card)
         name = path.basename(card_path)
         content = self.convert_card_content(card)
@@ -688,44 +775,54 @@ class GitHubPublisher(guru.PublisherFolders):
         card_metadata = self.get_metadata(card.id)
 
         old_card_path = card_metadata["external_path"]
-        new_card_path = self.get_external_card_path(card)
-        card_path_changed = path.dirname(new_card_path) != path.dirname(old_card_path)
-
         old_card_name = card_metadata["external_name"]
+
+        new_card_path = self.get_external_card_path(card)
         new_card_name = path.basename(new_card_path)
-        card_name_changed = new_card_name != old_card_name
+
+        alt_card_path = f"{path.dirname(new_card_path)}/{old_card_name}"
 
         external_card_response = (
             self.get_repository_content(new_card_path)
             or self.get_repository_content(old_card_path)
-            or self.get_repository_content(
-                f"{path.dirname(new_card_path)}/{old_card_name}"
-            )
+            or self.get_repository_content(alt_card_path)
         )
 
         if external_card_response.ok:
             self.update_external_metadata(card.id, external_card_response.json())
 
+        current_card_name = self.get_metadata(card.id)["external_name"]
+        current_card_path = self.get_metadata(card.id)["external_path"]
+
+        card_name_changed = new_card_name != current_card_name
+        card_path_changed = path.dirname(new_card_path) != path.dirname(
+            current_card_path
+        )
+
         if changes.content_changed or changes.folders_added or changes.folders_removed:
-            old_parent_folder = path.basename(path.dirname(old_card_path))
+            old_parent_folder = path.basename(path.dirname(current_card_path))
             new_parent_folder = path.basename(path.dirname(new_card_path))
             parent_folder_changed = new_parent_folder != old_parent_folder
 
             if card_name_changed and parent_folder_changed:
-                commit_message = f"Rename {old_card_path} to {new_card_path}"
+                commit_message = f"Rename {current_card_path} to {new_card_path}"
             elif card_name_changed:
-                commit_message = f"Rename {old_card_name} to {new_card_name}"
+                commit_message = f"Rename {current_card_name} to {new_card_name}"
             elif parent_folder_changed:
                 commit_message = f"Move {new_card_name} from '{old_parent_folder}' to '{new_parent_folder}'"
             else:
                 commit_message = f"Update {new_card_name}"
 
+            new_card_path_available = not self.get_repository_content(new_card_path).ok
+
             if (
-                card_path_changed or card_name_changed
-            ) and not self.get_repository_content(new_card_path):
+                (card_path_changed or card_name_changed)
+                and new_card_path_available
+                and external_card_response.ok
+            ):
                 self.rename_file_or_directory(
                     card.id,
-                    old_card_path,
+                    current_card_path,
                     new_card_path,
                     commit_message,
                 )
@@ -740,11 +837,25 @@ class GitHubPublisher(guru.PublisherFolders):
         return external_card_response
 
     def delete_external_card(self, external_id):
-        # If we want to automatically delete Markdown documents when their
-        # corresponding Guru cards are archived, we could implement that here.
-        card_name = external_id["name"]
-        card_path = external_id["path"]
-        card_sha = self.get_repository_content(card_path).json().get("sha")
+        """
+        Delete Markdown documents when their corresponding Guru Cards are archived.
+        """
+        guru_id = self.get_guru_id(external_id)
+        card_metadata = self.get_metadata(guru_id)
+        card_sha = card_metadata["external_sha"]
+        card_name = card_metadata["external_name"]
+        card_path = card_metadata["external_path"]
+
+        external_card_response = self.get_repository_content(card_path)
+
+        if not external_card_response.ok:
+            # Attempt to get the card path based on its blob SHA
+            card_path = self.get_external_path_by_sha(card_sha)
+
+        if not card_path:
+            # We cannot delete a file that does not exist
+            return None  # The associated metadata will still be deleted by the SDK
+
         return self.delete_a_file(card_path, f"Delete {card_name}", card_sha)
 
 
@@ -754,8 +865,13 @@ if __name__ == "__main__":
     source = guru.Guru(guru_user_email, guru_user_token)
     destination = GitHubPublisher(source)
 
-    guru_collection_id = environ["GURU_COLLECTION_ID"]
-    destination.publish_collection(guru_collection_id)
+    guru_collection_ids = [
+        id.strip() for id in environ["GURU_COLLECTION_IDS"].split(",")
+    ]
+
+    # Publish Collection(s)
+    for guru_collection_id in guru_collection_ids:
+        destination.publish_collection(guru_collection_id)
 
     # Delete Markdown documents when their corresponding Guru
     # cards are archived or removed from a folder or collection
